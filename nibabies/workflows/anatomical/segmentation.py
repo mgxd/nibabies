@@ -29,6 +29,7 @@ def init_segmentation_wf(
     sloppy: bool,
     method: ty.Literal['fast', 'jlf'] = 'fast',
     image_type: ty.Literal['T1w', 'T2w'] = 'T2w',
+    age_months: float | None = None,
     jlf_template_dir: Path | None = None,
     omp_nthreads: int = 1,
     has_aseg: bool = False,
@@ -55,33 +56,66 @@ def init_segmentation_wf(
         workflow.connect(inputnode, 'anat_aseg', aseg_buffer, 'anat_aseg')
 
     elif method == 'fast':
+        contrast = _fast_contrast(image_type, age_months)
         workflow.__desc__ = (
             'Brain tissue segmentation of cerebrospinal fluid (CSF), white-matter (WM), and '
             f'gray-matter (GM) was performed on the brain-extracted {image_type} using FSL '
             f'FAST, distributed with {fsl.Info.version() or "version unknown"}'
         )
-        # From FAST docs:
-        # Number of classes to be segmented.
-        # Normally you will want 3 (Grey Matter, White Matter and CSF).
-        # However, if there is very poor grey/white contrast you may want to reduce this to 2;
-        # alternatively, if there are strong lesions showing up as a fourth class, you may want
-        # to increase this. Also, if you are segmenting T2-weighted images, you may need to
-        # select 4 classes so that dark non-brain matter is processed correctly
-        # (this is not a problem with T1-weighted as CSF and dark non-brain matter look similar).
+        if contrast == 'isointense':
+            LOGGER.warning(
+                'ANAT Segmentation: GM and WM have similar intensities between 6 and 9 months '
+                'of age, so the FAST tissue labels may be unreliable. Consider providing a '
+                'precomputed segmentation.'
+            )
 
-        # fast_img_type = 1 if image_type == 'T1w' else 2
-        # fast_n_classes = 3
+        # FAST sorts classes by mean intensity; the image type sets the direction so that
+        # CSF is always the first class.
         fast = pe.Node(
             fsl.FAST(
                 segments=True,
                 no_bias=True,
                 probability_maps=True,
-                # img_type=1 if image_type == 'T1w' else 2,
-                # number_classes=fast_n_classes,
+                img_type=1 if image_type == 'T1w' else 2,
+                number_classes=4 if contrast == 'infantile' else 3,
             ),
             name='fast',
             mem_gb=3,
         )
+        workflow.connect([
+            (inputnode, fast, [('anat_brain', 'in_files')]),
+            (fast, to_dseg, [('partial_volume_map', 'in_dseg')]),
+            (to_dseg, outputnode, [('out_dseg', 'anat_dseg')]),
+        ])  # fmt:skip
+
+        if contrast == 'infantile':
+            workflow.__desc__ += (
+                '. As myelination is still in progress, four classes were estimated '
+                '(CSF, unmyelinated WM, GM, and myelinated WM), and both WM classes were '
+                'merged into a single WM class'
+            )
+            # Infantile T2w intensities, brightest first: CSF, unmyelinated WM, GM,
+            # myelinated WM.
+            to_dseg.inputs.lut = (0, 3, 2, 1, 2)
+            split_pve = pe.Node(
+                niu.Split(splits=[1, 1, 1, 1], squeeze=True),
+                name='split_pve',
+                run_without_submitting=True,
+            )
+            merge_wm = pe.Node(fsl.BinaryMaths(operation='add'), name='merge_wm')
+            fast2bids = pe.Node(
+                niu.Merge(3),
+                name='fast2bids',
+                run_without_submitting=True,
+            )
+            workflow.connect([
+                (fast, split_pve, [('partial_volume_files', 'inlist')]),
+                (split_pve, merge_wm, [('out2', 'in_file'), ('out4', 'operand_file')]),
+                (split_pve, fast2bids, [('out3', 'in1'), ('out1', 'in3')]),
+                (merge_wm, fast2bids, [('out_file', 'in2')]),
+                (fast2bids, outputnode, [('out', 'anat_tpms')]),
+            ])  # fmt:skip
+            return workflow  # NOTE: no aseg will be output
 
         to_dseg.inputs.lut = (0, 3, 1, 2)  # Maps: 0 -> 0, 3 -> 1, 1 -> 2, 2 -> 3.
         fast2bids = pe.Node(
@@ -90,9 +124,6 @@ def init_segmentation_wf(
             run_without_submitting=True,
         )
         workflow.connect([
-            (inputnode, fast, [('anat_brain', 'in_files')]),
-            (fast, to_dseg, [('partial_volume_map', 'in_dseg')]),
-            (to_dseg, outputnode, [('out_dseg', 'anat_dseg')]),
             (fast, fast2bids, [('partial_volume_files', 'inlist')]),
             (fast2bids, outputnode, [('out', 'anat_tpms')]),
         ])  # fmt:skip
@@ -210,6 +241,34 @@ def init_jlf_wf(
         (clean_label_file, outputnode, [('out_file', 'anat_aseg')]),
     ])  # fmt:skip
     return workflow
+
+
+def _fast_contrast(
+    image_type: ty.Literal['T1w', 'T2w'],
+    age_months: float | None,
+) -> ty.Literal['infantile', 'isointense', 'adult']:
+    """
+    Pick the tissue contrast FAST should expect from the image type and age.
+
+    >>> _fast_contrast('T2w', 3)
+    'infantile'
+    >>> _fast_contrast('T2w', 7)
+    'isointense'
+    >>> _fast_contrast('T2w', 10)
+    'adult'
+    >>> _fast_contrast('T1w', 3)
+    'adult'
+    >>> _fast_contrast('T2w', None)
+    'adult'
+
+    """
+    if image_type != 'T2w' or age_months is None:
+        return 'adult'
+    if age_months < 6:
+        return 'infantile'
+    if age_months < 10:
+        return 'isointense'
+    return 'adult'
 
 
 def _parse_jlf_templates(
